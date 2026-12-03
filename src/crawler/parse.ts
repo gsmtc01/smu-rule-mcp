@@ -171,3 +171,31 @@ function extractByText(html: string): ParsedArticle[] {
   }
   return articles;
 }
+
+export interface ParsedAttachment {
+  /** 원본이 붙인 파일명. 개정 차수 접두사("4017680967차_")는 떼어 낸다. */
+  pcfilename: string;
+  /** 서버 파일 ID (예: 110383560.hwp). */
+  serverfile: string;
+}
+
+/**
+ * 전문 페이지 끝의 별표·서식 목록을 추출한다.
+ *
+ * 각 항목은 downpage('파일명','110383560.hwp','ATTACH') 형태의 링크로 실린다.
+ * 별표 목록 API(getData2.jsp)가 실패할 때 이 목록으로 새 별표를 보충한다.
+ * 현재 판본에 붙은 것만 나오므로 과거 판본의 별표 이력은 얻을 수 없다.
+ */
+export function extractAttachments(html: string): ParsedAttachment[] {
+  const out = new Map<string, ParsedAttachment>();
+  const re = /downpage\(\s*'([^']*)'\s*,\s*'(\d+\.hwpx?)'\s*,\s*'ATTACH'\s*\)/gi;
+  for (const m of html.matchAll(re)) {
+    const serverfile = m[2];
+    if (out.has(serverfile)) continue;
+    const pcfilename = decodeEntities(m[1])
+      .replace(/^(?:\d+차_)+/, '')
+      .trim();
+    if (pcfilename) out.set(serverfile, { pcfilename, serverfile });
+  }
+  return [...out.values()];
+}

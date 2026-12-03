@@ -13,7 +13,7 @@ import {
   fetchRegulationText,
   type RegulationRow,
 } from './endpoints.js';
-import { extractArticles } from './parse.js';
+import { extractArticles, extractAttachments } from './parse.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '../..');
@@ -208,6 +208,55 @@ function replaceArticles(db: DatabaseSync, bookid: string, title: string, html: 
   return articles.length;
 }
 
+/**
+ * 별표 목록 API가 forms_listed_at을 기록하기 전에 마지막으로 성공한 날.
+ * 그 뒤 공포된 규정은 별표 목록이 실패하는 동안 전문 페이지에서 별표를 보충한다.
+ */
+const FORMS_LISTED_FALLBACK = '2026-10-18';
+
+/**
+ * 전문 페이지의 첨부 목록에서 표에 없는 별표만 추가한다.
+ *
+ * 이미 있는 행은 건드리지 않는다. 목록 API가 준 파일명("<별표1> (...)")이
+ * 전문 페이지의 표기("[별표1] (...)", 차수 접두사 등)보다 정돈되어 있기 때문이다.
+ * ordsort는 비워 둔다. list_forms가 ordsort 오름차순이라 새 별표가 위에 온다.
+ */
+function addFormsFromText(
+  db: DatabaseSync,
+  r: RegulationRow,
+  html: string,
+  fetchedAt: string,
+): number {
+  const ins = db.prepare(
+    `INSERT INTO forms (serverfile, bookid, pcfilename, title, bookcode, bookcd, filecd,
+       revcd, revcha, statecd, promuldt, startdt, ordsort)
+     VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL)
+     ON CONFLICT(serverfile) DO NOTHING`,
+  );
+  let added = 0;
+  for (const a of extractAttachments(html)) {
+    const info = ins.run(
+      a.serverfile,
+      r.bookid,
+      a.pcfilename,
+      r.title,
+      r.bookcode ?? null,
+      r.bookcd ?? null,
+      r.revcd ?? null,
+      num(r.revcha),
+      r.statecd ?? null,
+      r.promuldt ?? null,
+      r.startdt ?? null,
+    );
+    added += Number(info.changes);
+  }
+  db.prepare(
+    `INSERT INTO form_sources (bookid, parsed_at) VALUES (?, ?)
+     ON CONFLICT(bookid) DO UPDATE SET parsed_at = excluded.parsed_at`,
+  ).run(r.bookid, fetchedAt);
+  return added;
+}
+
 function countSuperseded(db: DatabaseSync): number {
   return Number(
     (db.prepare(`SELECT COUNT(*) AS n FROM regulations WHERE missing_since IS NOT NULL`).get() as {
@@ -296,11 +345,97 @@ async function main(): Promise<void> {
 
   markSuperseded(db, fetchedAt);
 
-  // 2) 전문: 개정판이 바뀐 것만 받는다.
-  const targets = all.filter((r) => needsText(db, r));
+  // 2) 별표·서식 목록: 메타데이터만. 파일은 요청 시 내려받는다.
+  //
+  // 전문보다 먼저 받는다. 실패하면 전문 페이지에서 별표를 보충해야 하므로
+  // 어떤 규정의 전문을 받을지가 이 결과에 달려 있다.
+  //
+  // 목록 조회가 실패해도 규정 갱신분은 배포한다. 복원한 이전 DB의 별표 메타는
+  // 그대로 남는다. 2026-12 원본의 getData2.jsp가 HTTP 500을 계속 돌려주면서
+  // (원본 웹 화면의 서식정보 메뉴도 같은 오류) 이 한 단계 때문에 규정 개정까지
+  // 배포되지 못한 일이 있었다. 처음부터 수집하는 경우에는 남은 메타가 없어
+  // verifyDb의 하한에서 걸린다.
+  let forms: Awaited<ReturnType<typeof fetchFormList>> = { total: '0', result: [] };
+  let formsOk = true;
+  try {
+    forms = await fetchFormList(fetcher);
+    log(`별표·서식 메타 ${forms.result.length}건 (total=${forms.total})`);
+  } catch (err) {
+    if (err instanceof CrawlAbort) throw err;
+    formsOk = false;
+    log(`! 별표·서식 목록 실패. 이전 메타를 유지하고 전문 페이지에서 보충합니다: ${String(err)}`);
+    // GitHub Actions에서 실행 요약에 경고로 표시된다.
+    if (process.env.GITHUB_ACTIONS) {
+      console.log(
+        `::warning title=별표 목록 실패::별표 목록 API가 실패해 전문 페이지의 첨부 목록으로 보충했습니다.`,
+      );
+    }
+  }
+
+  if (formsOk) {
+    const insForm = db.prepare(
+      `INSERT INTO forms (serverfile, bookid, pcfilename, title, bookcode, bookcd, filecd,
+         revcd, revcha, statecd, promuldt, startdt, ordsort)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(serverfile) DO UPDATE SET
+         pcfilename=excluded.pcfilename, title=excluded.title, statecd=excluded.statecd,
+         promuldt=excluded.promuldt, startdt=excluded.startdt, ordsort=excluded.ordsort`,
+    );
+    const knownBook = db.prepare(`SELECT 1 AS ok FROM regulations WHERE bookid = ?`);
+
+    transaction(db, () => {
+      for (const f of forms.result) {
+        insForm.run(
+          f.serverfile,
+          // 목록에 없는 규정을 참조하면 FK 제약에 걸리므로 끊어 둔다.
+          knownBook.get(f.bookid) ? f.bookid : null,
+          f.pcfilename,
+          f.title ?? null,
+          f.bookcode ?? null,
+          f.bookcd ?? null,
+          f.filecd ?? null,
+          f.revcd ?? null,
+          num(f.revcha),
+          f.statecd ?? null,
+          f.promuldt ?? null,
+          f.startdt ?? null,
+          num(f.ordsort),
+        );
+      }
+    });
+  }
+
+  // 3) 전문: 개정판이 바뀐 것만 받는다.
+  //
+  // 별표 목록이 실패했으면, 목록을 마지막으로 받은 뒤 공포된 현행 규정 중 아직
+  // 전문에서 별표를 보충하지 않은 것도 한 번 받는다. 그 사이의 개정으로 새로
+  // 붙은 별표가 빠지지 않게 하기 위함이다. form_sources에 기록해 반복하지 않는다.
+  const changed = all.filter((r) => needsText(db, r));
+  let backfill: RegulationRow[] = [];
+  if (!formsOk) {
+    const listedAt =
+      (db.prepare(`SELECT value FROM meta WHERE key = 'forms_listed_at'`).get() as
+        | { value: string }
+        | undefined)?.value ?? FORMS_LISTED_FALLBACK;
+    const since = listedAt.slice(0, 10);
+    const parsed = db.prepare(`SELECT 1 AS ok FROM form_sources WHERE bookid = ?`);
+    const changedIds = new Set(changed.map((r) => r.bookid));
+    backfill = all.filter(
+      (r) =>
+        r.statecd === '5000' &&
+        !changedIds.has(r.bookid) &&
+        (r.promuldt ?? '') >= since &&
+        !parsed.get(r.bookid),
+    );
+    if (backfill.length > 0) {
+      log(`별표 보충을 위해 ${since} 이후 공포된 규정 ${backfill.length}건의 전문을 다시 받습니다`);
+    }
+  }
+  const targets = [...changed, ...backfill];
   log(`전문 수집 대상 ${targets.length}건 (전체 ${all.length}건)`);
 
   let done = 0;
+  let formsAdded = 0;
   for (const r of targets) {
     try {
       const html =
@@ -311,69 +446,24 @@ async function main(): Promise<void> {
       await ensureSession(fetcher, html);
 
       let n = 0;
+      let added = 0;
       transaction(db, () => {
         n = replaceArticles(db, r.bookid, r.title, html);
+        if (!formsOk) added = addFormsFromText(db, r, html, fetchedAt);
       });
+      formsAdded += added;
       done++;
-      log(`  [${done}/${targets.length}] ${r.title} (조문 ${n})`);
+      log(
+        `  [${done}/${targets.length}] ${r.title} (조문 ${n}` +
+          `${added > 0 ? `, 새 별표 ${added}` : ''})`,
+      );
     } catch (err) {
       if (err instanceof CrawlAbort) throw err;
       // 개별 실패는 건너뛴다. 다음 실행에서 다시 대상이 된다.
       log(`  ! 실패: ${r.title} (${r.bookid}): ${String(err)}`);
     }
   }
-
-  // 3) 별표·서식: 메타데이터만. 파일은 요청 시 내려받는다.
-  //
-  // 목록 조회가 실패해도 규정 갱신분은 배포한다. 복원한 이전 DB의 별표 메타는
-  // 그대로 남는다. 2026-12 원본의 getData2.jsp가 HTTP 500을 계속 돌려주면서
-  // 이 한 단계 때문에 규정 개정까지 배포되지 못한 일이 있었다.
-  // 처음부터 수집하는 경우에는 남은 메타가 없어 verifyDb의 하한에서 걸린다.
-  let forms: Awaited<ReturnType<typeof fetchFormList>> = { total: '0', result: [] };
-  let formsOk = true;
-  try {
-    forms = await fetchFormList(fetcher);
-    log(`별표·서식 메타 ${forms.result.length}건 (total=${forms.total})`);
-  } catch (err) {
-    if (err instanceof CrawlAbort) throw err;
-    formsOk = false;
-    log(`! 별표·서식 목록 실패. 이전 메타를 유지합니다: ${String(err)}`);
-    // GitHub Actions에서 실행 요약에 경고로 표시된다.
-    if (process.env.GITHUB_ACTIONS) {
-      console.log(`::warning title=별표 목록 실패::이전 별표·서식 메타를 유지하고 규정만 갱신했습니다.`);
-    }
-  }
-
-  const insForm = db.prepare(
-    `INSERT INTO forms (serverfile, bookid, pcfilename, title, bookcode, bookcd, filecd,
-       revcd, revcha, statecd, promuldt, startdt, ordsort)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(serverfile) DO UPDATE SET
-       pcfilename=excluded.pcfilename, title=excluded.title, statecd=excluded.statecd,
-       promuldt=excluded.promuldt, startdt=excluded.startdt, ordsort=excluded.ordsort`,
-  );
-  const knownBook = db.prepare(`SELECT 1 AS ok FROM regulations WHERE bookid = ?`);
-
-  transaction(db, () => {
-    for (const f of forms.result) {
-      insForm.run(
-        f.serverfile,
-        // 목록에 없는 규정을 참조하면 FK 제약에 걸리므로 끊어 둔다.
-        knownBook.get(f.bookid) ? f.bookid : null,
-        f.pcfilename,
-        f.title ?? null,
-        f.bookcode ?? null,
-        f.bookcd ?? null,
-        f.filecd ?? null,
-        f.revcd ?? null,
-        num(f.revcha),
-        f.statecd ?? null,
-        f.promuldt ?? null,
-        f.startdt ?? null,
-        num(f.ordsort),
-      );
-    }
-  });
+  if (!formsOk) log(`전문 페이지에서 보충한 새 별표 ${formsAdded}건`);
 
   const meta = db.prepare(
     `INSERT INTO meta (key, value) VALUES (?, ?)
