@@ -306,8 +306,25 @@ async function main(): Promise<void> {
   }
 
   // 3) 별표·서식: 메타데이터만. 파일은 요청 시 내려받는다.
-  const forms = await fetchFormList(fetcher);
-  log(`별표·서식 메타 ${forms.result.length}건 (total=${forms.total})`);
+  //
+  // 목록 조회가 실패해도 규정 갱신분은 배포한다. 복원한 이전 DB의 별표 메타는
+  // 그대로 남는다. 2026-12 원본의 getData2.jsp가 HTTP 500을 계속 돌려주면서
+  // 이 한 단계 때문에 규정 개정까지 배포되지 못한 일이 있었다.
+  // 처음부터 수집하는 경우에는 남은 메타가 없어 verifyDb의 하한에서 걸린다.
+  let forms: Awaited<ReturnType<typeof fetchFormList>> = { total: '0', result: [] };
+  let formsOk = true;
+  try {
+    forms = await fetchFormList(fetcher);
+    log(`별표·서식 메타 ${forms.result.length}건 (total=${forms.total})`);
+  } catch (err) {
+    if (err instanceof CrawlAbort) throw err;
+    formsOk = false;
+    log(`! 별표·서식 목록 실패. 이전 메타를 유지합니다: ${String(err)}`);
+    // GitHub Actions에서 실행 요약에 경고로 표시된다.
+    if (process.env.GITHUB_ACTIONS) {
+      console.log(`::warning title=별표 목록 실패::이전 별표·서식 메타를 유지하고 규정만 갱신했습니다.`);
+    }
+  }
 
   const insForm = db.prepare(
     `INSERT INTO forms (serverfile, bookid, pcfilename, title, bookcode, bookcd, filecd,
@@ -349,7 +366,12 @@ async function main(): Promise<void> {
   meta.run('built_at', new Date().toISOString());
   meta.run('source_url', 'https://rule.smu.ac.kr');
   meta.run('regulation_count', String(all.length));
-  meta.run('form_count', String(forms.result.length));
+  // 원본 목록에는 같은 serverfile이 여러 번 나와 표에 병합된다. 실제 건수를 기록한다.
+  meta.run(
+    'form_count',
+    String((db.prepare('SELECT COUNT(*) AS n FROM forms').get() as { n: number }).n),
+  );
+  if (formsOk) meta.run('forms_listed_at', new Date().toISOString());
   meta.run('superseded_count', String(countSuperseded(db)));
 
   log(`완료. 요청 ${fetcher.stats.requests}회, DB: ${DB_PATH}`);
