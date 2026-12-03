@@ -28,6 +28,10 @@ import { cacheInfo, fetchFormFile } from './download.js';
  * 야간에 만들어진 로컬 DB를 읽어 응답한다.
  */
 
+/** PORT가 지정되면 Streamable HTTP, 아니면 stdio로 뜬다(파일 끝의 트랜스포트 선택 참조). */
+const port = Number(process.env.PORT ?? 0);
+const HTTP_MODE = port > 0;
+
 const db = openDb();
 const meta = getMeta(db);
 
@@ -281,10 +285,22 @@ server.registerTool(
       output_dir: z
         .string()
         .optional()
-        .describe('저장할 디렉터리. 생략하면 사용자가 접근 가능한 기본 위치에 저장한다.'),
+        .describe(
+          '저장할 디렉터리. 생략하면 사용자가 접근 가능한 기본 위치에 저장한다. ' +
+            'HTTP 모드에서는 지정할 수 없다.',
+        ),
     },
   },
   async ({ serverfile, output_dir }) => {
+    // HTTP 모드의 호출자는 서버 호스트의 사용자가 아니다. 저장 위치를
+    // 고르게 하면 원격에서 서버 파일 시스템 아무 곳에나 쓸 수 있게 된다.
+    if (HTTP_MODE && output_dir !== undefined) {
+      return text(
+        'HTTP 모드에서는 output_dir을 지정할 수 없습니다. ' +
+          '서버 운영자가 SMU_FORM_DIR로 정한 위치에 저장됩니다.',
+      );
+    }
+
     const row = asRow<{ serverfile: string; pcfilename: string; title: string | null }>(
       db
         .prepare('SELECT serverfile, pcfilename, title FROM forms WHERE serverfile = ?')
@@ -306,7 +322,7 @@ server.registerTool(
           `  크기: ${(r.bytes / 1024).toFixed(1)} KB${r.cached ? ' (캐시됨, 원본 접속 없음)' : ''}`,
           '',
           '한글(HWP) 파일입니다. 위 경로에서 바로 열 수 있습니다.',
-          '다른 위치에 두려면 output_dir을 지정하세요.',
+          ...(HTTP_MODE ? [] : ['다른 위치에 두려면 output_dir을 지정하세요.']),
           '저작권은 상명대학교에 있습니다.',
         ].join('\n'),
       );
@@ -353,19 +369,62 @@ server.registerTool(
  * 기본은 stdio다. 데스크톱 앱·CLI처럼 프로세스를 직접 띄우는 클라이언트가 쓴다.
  * PORT가 지정되면 Streamable HTTP로 뜬다. claude.ai나 ChatGPT처럼 브라우저에서
  * 쓰는 클라이언트는 로컬 프로세스를 띄울 수 없어 접근 가능한 URL이 필요하다.
+ *
+ * HTTP 모드의 접근 통제:
+ * - 기본 바인딩은 루프백(127.0.0.1)이다. 외부에 열려면 SMU_HTTP_HOST를 지정한다.
+ * - Host 헤더를 허용 목록과 대조해 DNS 리바인딩을 막는다. 공개 도메인으로
+ *   운영하면 SMU_HTTP_ALLOWED_HOSTS에 그 도메인을 넣는다.
+ * - SMU_HTTP_TOKEN을 지정하면 같은 값의 Bearer 토큰이 있는 요청만 받는다.
  */
-const port = Number(process.env.PORT ?? 0);
-
-if (port > 0) {
+if (HTTP_MODE) {
   const { StreamableHTTPServerTransport } = await import(
     '@modelcontextprotocol/sdk/server/streamableHttp.js'
   );
   const { createServer } = await import('node:http');
+  const { createHash, timingSafeEqual } = await import('node:crypto');
+
+  const host = process.env.SMU_HTTP_HOST || '127.0.0.1';
+  const isLoopback = ['127.0.0.1', '::1', 'localhost'].includes(host);
+
+  // SDK는 Host 헤더를 포트까지 포함해 정확히 비교한다.
+  const allowedHosts = [
+    `localhost:${port}`,
+    `127.0.0.1:${port}`,
+    `[::1]:${port}`,
+    ...(process.env.SMU_HTTP_ALLOWED_HOSTS ?? '')
+      .split(',')
+      .map((h) => h.trim())
+      .filter(Boolean),
+  ];
+
+  const token = process.env.SMU_HTTP_TOKEN ?? '';
+  // 길이가 달라도 비교 시간이 같도록 해시끼리 비교한다.
+  const digest = (s: string) => createHash('sha256').update(s).digest();
+  const expected = digest(`Bearer ${token}`);
+  const authorized = (header: string | undefined): boolean =>
+    !token || timingSafeEqual(digest(header ?? ''), expected);
+
+  if (!isLoopback && !token) {
+    console.error(
+      `경고: ${host}에 바인딩했지만 SMU_HTTP_TOKEN이 없습니다. ` +
+        '포트에 닿는 누구나 도구를 호출할 수 있습니다. 토큰을 지정하거나 앞단에서 인증을 거세요.',
+    );
+  }
 
   createServer((req, res) => {
     if (req.url?.startsWith('/health')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, name: 'smu-rule-mcp' }));
+      return;
+    }
+    // 본문을 읽기 전에 거른다. 인증되지 않은 요청에 메모리를 쓰지 않기 위함이다.
+    if (!authorized(req.headers.authorization)) {
+      res.writeHead(401, {
+        'Content-Type': 'application/json',
+        'WWW-Authenticate': 'Bearer',
+      });
+      res.end(JSON.stringify({ error: 'unauthorized' }));
+      req.resume();
       return;
     }
     const chunks: Buffer[] = [];
@@ -380,7 +439,11 @@ if (port > 0) {
       void (async () => {
         // 요청마다 새로 만들고 끝나면 정리한다(상태 없는 처리).
         const s = buildServer();
-        const t = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+        const t = new StreamableHTTPServerTransport({
+          sessionIdGenerator: undefined,
+          enableDnsRebindingProtection: true,
+          allowedHosts,
+        });
         res.on('close', () => {
           void t.close();
           void s.close();
@@ -389,8 +452,12 @@ if (port > 0) {
         await t.handleRequest(req, res, body);
       })();
     });
-  }).listen(port, () => {
-    console.error(`smu-rule-mcp: http://localhost:${port} (Streamable HTTP)`);
+  }).listen(port, host, () => {
+    const shown = host.includes(':') ? `[${host}]` : host;
+    console.error(
+      `smu-rule-mcp: http://${shown}:${port} (Streamable HTTP` +
+        `${token ? ', 토큰 인증' : ''})`,
+    );
   });
 } else {
   const transport = new StdioServerTransport();
