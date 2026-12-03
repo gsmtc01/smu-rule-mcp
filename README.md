@@ -127,8 +127,15 @@ ChatGPT 쪽에서 로컬 MCP를 지원하는 건 Codex CLI뿐이니 그걸 쓰�
 
 > 참고: `PORT`를 지정하면 이 서버가 HTTP로 뜨는 모드도 있습니다. 직접
 > 호스팅하려는 사람을 위한 기능이라, 공용 서버가 생기기 전까지 웹
-> 클라이언트에서 쓰려면 각자 배포해야 합니다. 공개 주소로 띄우면 원본 시스템에
-> 접속하는 `download_form`도 같이 열리니 접근 제한을 걸어 두세요.
+> 클라이언트에서 쓰려면 각자 배포해야 합니다.
+>
+> HTTP 모드는 기본적으로 `127.0.0.1`에서만 접속을 받고, `Host` 헤더가
+> `localhost:<PORT>`, `127.0.0.1:<PORT>`가 아니면 거부합니다(DNS 리바인딩 방지).
+> 외부에 열려면 `SMU_HTTP_HOST`(예: `0.0.0.0`)와 `SMU_HTTP_ALLOWED_HOSTS`(공개
+> 도메인)를 지정하고, 반드시 `SMU_HTTP_TOKEN`으로 토큰 인증을 켜거나 앞단에서
+> 인증을 거세요. 공개 주소로 띄우면 원본 시스템에 접속하는 `download_form`도
+> 같이 열립니다. HTTP 모드에서는 `output_dir`을 받지 않으며, 별표 파일은 서버
+> 운영자가 정한 위치(`SMU_FORM_DIR`)에만 저장됩니다.
 
 ## 도구
 
@@ -213,7 +220,8 @@ npm run update-data
 
 캐시는 ID 이름으로 저장하지만, 사용자에게 건네는 사본은 원래 파일명을 붙여 찾기
 쉬운 위치에 둡니다. 저장 위치는 `SMU_FORM_DIR` > `~/Claude` > `~/Downloads`
-순으로 정해지며, 도구 호출 시 `output_dir`로 직접 지정할 수도 있습니다.
+순으로 정해지며, 도구 호출 시 `output_dir`로 직접 지정할 수도 있습니다
+(stdio 모드에서만. HTTP 모드의 호출자는 서버 저장 위치를 고를 수 없습니다).
 
 원본 파일명은 대부분 `<별표1> (...)` 형태인데 `<`와 `>`는 Windows에서 쓸 수 없어
 `[별표1] (...)`로 바꿔 저장합니다. 전체 822건을 이 규칙으로 검사합니다
@@ -228,6 +236,9 @@ npm run update-data
 | `SMU_FORM_DIR` | 내려받은 별표를 놓을 위치 |
 | `SMU_DATA_URL` | 데이터 배포 URL을 직접 지정 |
 | `PORT` | 지정하면 stdio 대신 HTTP 서버로 실행 (직접 호스팅용) |
+| `SMU_HTTP_HOST` | HTTP 모드의 바인딩 주소 (기본: `127.0.0.1`) |
+| `SMU_HTTP_ALLOWED_HOSTS` | 추가로 허용할 `Host` 헤더 값, 쉼표로 구분 (예: `rules.example.org`) |
+| `SMU_HTTP_TOKEN` | 지정하면 `Authorization: Bearer <값>`이 맞는 요청만 받음 |
 | `SMU_CRAWLER_DISABLED` | 수집기 킬 스위치 |
 
 ## 문제 해결
