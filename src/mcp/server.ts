@@ -375,6 +375,8 @@ server.registerTool(
  * - Host 헤더를 허용 목록과 대조해 DNS 리바인딩을 막는다. 공개 도메인으로
  *   운영하면 SMU_HTTP_ALLOWED_HOSTS에 그 도메인을 넣는다.
  * - SMU_HTTP_TOKEN을 지정하면 같은 값의 Bearer 토큰이 있는 요청만 받는다.
+ * - 요청 본문은 MAX_BODY_BYTES까지만 받는다. 본문을 여기서 직접 파싱하므로
+ *   SDK의 크기 제한이 적용되지 않는다.
  */
 if (HTTP_MODE) {
   const { StreamableHTTPServerTransport } = await import(
@@ -386,8 +388,8 @@ if (HTTP_MODE) {
   const host = process.env.SMU_HTTP_HOST || '127.0.0.1';
   const isLoopback = ['127.0.0.1', '::1', 'localhost'].includes(host);
 
-  // SDK는 Host 헤더를 포트까지 포함해 정확히 비교한다.
-  const allowedHosts = [
+  // Host 헤더는 포트까지 포함해 정확히 비교한다(대소문자 무시).
+  const allowedHosts = new Set([
     `localhost:${port}`,
     `127.0.0.1:${port}`,
     `[::1]:${port}`,
@@ -395,7 +397,20 @@ if (HTTP_MODE) {
       .split(',')
       .map((h) => h.trim())
       .filter(Boolean),
-  ];
+  ].map((h) => h.toLowerCase()));
+
+  /** MCP 요청은 작은 JSON이다. 1 MiB면 충분하다. */
+  const MAX_BODY_BYTES = 1024 * 1024;
+
+  const reply = (
+    res: import('node:http').ServerResponse,
+    status: number,
+    body: object,
+    headers: Record<string, string> = {},
+  ) => {
+    res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
+    res.end(JSON.stringify(body));
+  };
 
   const token = process.env.SMU_HTTP_TOKEN ?? '';
   // 길이가 달라도 비교 시간이 같도록 해시끼리 비교한다.
@@ -417,19 +432,42 @@ if (HTTP_MODE) {
       res.end(JSON.stringify({ ok: true, name: 'smu-rule-mcp' }));
       return;
     }
-    // 본문을 읽기 전에 거른다. 인증되지 않은 요청에 메모리를 쓰지 않기 위함이다.
-    if (!authorized(req.headers.authorization)) {
-      res.writeHead(401, {
-        'Content-Type': 'application/json',
-        'WWW-Authenticate': 'Bearer',
-      });
-      res.end(JSON.stringify({ error: 'unauthorized' }));
+    // 아래 검사는 모두 본문을 읽기 전에 한다. 거부할 요청에 메모리를 쓰지 않기 위함이다.
+    // DNS 리바인딩: 브라우저가 보낸 요청이면 Host가 공격자 도메인이 된다.
+    if (!allowedHosts.has((req.headers.host ?? '').toLowerCase())) {
+      reply(res, 403, { error: 'host not allowed' });
       req.resume();
       return;
     }
+    if (!authorized(req.headers.authorization)) {
+      reply(res, 401, { error: 'unauthorized' }, { 'WWW-Authenticate': 'Bearer' });
+      req.resume();
+      return;
+    }
+    if (Number(req.headers['content-length'] ?? 0) > MAX_BODY_BYTES) {
+      reply(res, 413, { error: 'payload too large' }, { Connection: 'close' });
+      req.resume();
+      return;
+    }
+
+    // Content-Length가 없거나(chunked) 거짓이어도 실제로 받은 양으로 다시 끊는다.
     const chunks: Buffer[] = [];
-    req.on('data', (c) => chunks.push(c as Buffer));
+    let received = 0;
+    let tooLarge = false;
+    req.on('data', (c: Buffer) => {
+      if (tooLarge) return;
+      received += c.length;
+      if (received > MAX_BODY_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        res.on('finish', () => req.destroy());
+        reply(res, 413, { error: 'payload too large' }, { Connection: 'close' });
+        return;
+      }
+      chunks.push(c);
+    });
     req.on('end', () => {
+      if (tooLarge) return;
       let body: unknown;
       try {
         body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : undefined;
@@ -439,18 +477,18 @@ if (HTTP_MODE) {
       void (async () => {
         // 요청마다 새로 만들고 끝나면 정리한다(상태 없는 처리).
         const s = buildServer();
-        const t = new StreamableHTTPServerTransport({
-          sessionIdGenerator: undefined,
-          enableDnsRebindingProtection: true,
-          allowedHosts,
-        });
+        const t = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
         res.on('close', () => {
           void t.close();
           void s.close();
         });
         await s.connect(t);
         await t.handleRequest(req, res, body);
-      })();
+      })().catch((err: unknown) => {
+        console.error('요청 처리 실패:', err);
+        if (!res.headersSent) reply(res, 500, { error: 'internal error' });
+        else res.end();
+      });
     });
   }).listen(port, host, () => {
     const shown = host.includes(':') ? `[${host}]` : host;
