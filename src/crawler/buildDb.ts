@@ -265,11 +265,28 @@ async function main(): Promise<void> {
   await initSession(fetcher);
 
   // 1) 목록: 현행 + 폐지
+  //
+  // 원본은 같은 bookid를 현행과 폐지 목록에 동시에 올리는 일이 있다(2026-12 확인).
+  // 그대로 이어 붙이면 같은 규정을 두 번 받고, 뒤의 폐지 행이 현행 행을 덮으며,
+  // 목록 건수가 실제 행 수보다 많아져 verifyDb의 대조에 걸린다.
+  // bookid로 중복을 없애고, 먼저 나온 현행 목록의 행을 쓴다.
   const all: RegulationRow[] = [];
+  const seen = new Map<string, { key: string; statecd: string }>();
   for (const key of ['A', 'F'] as const) {
     const list = await fetchRegulationList(fetcher, key);
     log(`목록 ${key}: ${list.result.length}건 (total=${list.total})`);
-    all.push(...list.result);
+    for (const r of list.result) {
+      const prev = seen.get(r.bookid);
+      if (prev) {
+        log(
+          `  · 중복 bookid ${r.bookid} (${r.title}): 목록 ${prev.key}(statecd ${prev.statecd})의 행을 쓰고 ` +
+            `목록 ${key}(statecd ${r.statecd})의 행은 무시`,
+        );
+        continue;
+      }
+      seen.set(r.bookid, { key, statecd: r.statecd });
+      all.push(r);
+    }
   }
 
   transaction(db, () => {
