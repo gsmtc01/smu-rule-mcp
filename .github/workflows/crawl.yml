@@ -2,12 +2,19 @@ name: crawl
 
 # 야간 수집 → 검증 → Release 배포.
 #
-# 02:00 KST = 17:00 UTC. GitHub의 예약 실행은 수십 분 지연될 수 있으나,
-# 수집 허용 시간대가 KST 02–05시라 3시간의 여유가 있다.
-# 지연이 그 범위를 넘으면 수집기가 스스로 중단한다(exit 2).
+# 수집 허용 시간대는 KST 02–05시다. GitHub의 예약 실행은 몇 시간씩 늦게
+# 시작되는 일이 잦아(2026년 10월에는 대부분 KST 5–8시에 시작), 02시에 맞춰
+# 예약하면 시간대를 놓친다. 그래서 일찍 예약해 두고, 02시 전에 시작하면
+# 02시까지 기다렸다가 수집한다.
+#
+#   23:23 KST (14:23 UTC)  주 예약. 늦어도 3시간 안에 시작하면 02시를 기다린다.
+#   01:41 KST (16:41 UTC)  예비 예약. 주 예약이 그날 배포를 마쳤으면 건너뛴다.
+#
+# 시간대를 벗어나 시작하면 수집기가 스스로 중단하고(exit 2) 경고를 남긴다.
 on:
   schedule:
-    - cron: '0 17 * * *'
+    - cron: '23 14 * * *'
+    - cron: '41 16 * * *'
   workflow_dispatch:
     inputs:
       force:
@@ -16,33 +23,87 @@ on:
         default: false
 
 # 이전 실행이 끝나기 전에 겹쳐 돌지 않게 한다. 동시 수집은 원본에 대한 부하를 배가한다.
+# 예비 예약은 주 예약이 끝날 때까지 기다린 뒤, 아래 gate에서 건너뛴다.
 concurrency:
   group: crawl
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  DATA_TAG: data-latest
 
 jobs:
-  crawl:
-    # 저장소 변수 SMU_CRAWLER_DISABLED = 'true' 이면 수집을 중단한다(킬 스위치).
-    if: vars.SMU_CRAWLER_DISABLED != 'true'
+  # 예약 실행이 하루에 두 번 수집하지 않도록, 최근 배포가 있으면 건너뛴다.
+  gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 5
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          updated=$(gh release view "$DATA_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[] | select(.name == "smu-rule.sqlite.gz") | .updatedAt' || true)
+          if [ -n "$updated" ]; then
+            age=$(( $(date -u +%s) - $(date -u -d "$updated" +%s) ))
+            # 같은 밤의 배포만 걸러낸다(다음 날 주 예약은 18시간 이상 뒤).
+            if [ "$age" -lt 43200 ]; then
+              echo "최근 배포(${updated}, $((age / 60))분 전)가 있어 건너뜁니다."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+  crawl:
+    needs: gate
+    # 저장소 변수 SMU_CRAWLER_DISABLED = 'true' 이면 수집을 중단한다(킬 스위치).
+    if: needs.gate.outputs.skip != 'true' && vars.SMU_CRAWLER_DISABLED != 'true'
+    runs-on: ubuntu-latest
+    # 02시까지 최대 약 2시간 40분을 기다리고, 전체 재수집도 감안한다.
+    timeout-minutes: 240
+    permissions:
+      contents: write
     env:
-      GH_TOKEN: ${{ github.token }}
-      DATA_TAG: data-latest
       SMU_DB_PATH: data/smu-rule.sqlite
 
     steps:
-      - uses: actions/checkout@v4
+      # 예약 실행이 02시 전에 시작했으면 02시까지 기다린다.
+      # 수동 실행은 기다리지 않는다(시간대 밖이면 force로 실행한다).
+      - name: 수집 시간대 대기
+        if: github.event_name == 'schedule'
+        run: |
+          hour=$(TZ=Asia/Seoul date +%H)
+          if [ "$hour" -ge 23 ] || [ "$hour" -lt 2 ]; then
+            target=$(TZ=Asia/Seoul date -d "$( [ "$hour" -ge 23 ] && echo tomorrow || echo today ) 02:01" +%s)
+            wait=$(( target - $(date +%s) ))
+            echo "KST ${hour}시 시작. 02:01까지 $((wait / 60))분 대기합니다."
+            sleep "$wait"
+          else
+            echo "KST ${hour}시 시작. 대기 없이 진행합니다."
+          fi
 
-      - uses: actions/setup-node@v4
+      # 서드파티 액션은 태그가 아니라 커밋으로 고정한다(태그는 옮겨질 수 있다).
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24' # node:sqlite를 플래그 없이 사용
           cache: npm
 
-      - run: npm ci
+      # 의존성의 설치 스크립트는 실행하지 않는다. 필요한 패키지가 없고,
+      # 이 작업은 저장소 쓰기 권한을 갖고 있다.
+      - run: npm ci --ignore-scripts
       - run: npm run build
 
       # node:sqlite는 버전에 따라 플래그가 필요했다. 수집을 시작하기 전에
@@ -58,9 +119,12 @@ jobs:
 
       # 직전 배포본을 복원한다. 이것이 없으면 매 실행이 전체 재수집이 되어
       # 수집 정책에 어긋난다. 첫 실행에서는 실패해도 정상이다.
+      # 토큰은 이 단계에만 준다.
       - name: 이전 DB 복원
         id: restore
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -o pipefail
           mkdir -p data
@@ -97,9 +161,10 @@ jobs:
           set -e
           # exit 2 = 수집기의 자체 중단(시간대 밖, 킬 스위치, 서킷 브레이커).
           # 비정상이 아니므로 워크플로를 실패시키지 않고 배포만 건너뛴다.
+          # 다만 조용히 넘어가면 데이터가 멈춘 것을 알아채기 어려우므로 경고를 남긴다.
           if [ $code -eq 2 ]; then
             echo "skipped=true" >> "$GITHUB_OUTPUT"
-            echo "수집기가 스스로 중단했습니다. 배포를 건너뜁니다."
+            echo "::warning title=수집 건너뜀::수집기가 스스로 중단해 배포를 건너뛰었습니다(KST $(TZ=Asia/Seoul date +%H:%M))."
             exit 0
           fi
           exit $code
@@ -117,7 +182,7 @@ jobs:
       # 데이터에는 항상 고지를 함께 첨부한다(NOTICE.md §2).
       - name: Release 배포
         if: steps.crawl.outputs.skipped != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ env.DATA_TAG }}
           name: 규정 데이터 (최신)
