@@ -287,7 +287,10 @@ Node 22.5 미만이거나 플래그가 필요한 버전입니다. Node 24 이상
 
 ## 데이터 파이프라인
 
-수집은 [`.github/workflows/crawl.yml`](./.github/workflows/crawl.yml)이 매일 02:00 KST에 돌립니다.
+수집은 [`.github/workflows/crawl.yml`](./.github/workflows/crawl.yml)이 매일 밤 KST 02–05시 사이에 돌립니다.
+GitHub의 예약 실행은 몇 시간씩 늦게 시작되는 일이 잦아서, 23:23에 예약해 두고 02시 전에
+시작하면 02시까지 기다렸다가 수집합니다. 01:41의 예비 예약은 그날 배포가 이미 끝났으면 건너뜁니다.
+시간대를 놓쳐 수집기가 스스로 중단하면 실행 기록에 경고가 남습니다.
 
 ```
 이전 Release 복원 → 증분 수집 → 무결성 검증 → gzip → Release(data-latest) 배포
