@@ -92,6 +92,13 @@ CREATE TABLE IF NOT EXISTS forms (
 
 CREATE INDEX IF NOT EXISTS idx_forms_book ON forms(bookid);
 
+-- 별표 목록 API(getData2.jsp)가 실패할 때 전문 페이지에서 별표를 보충한 규정.
+-- 같은 규정을 실패가 이어지는 동안 매번 다시 받지 않도록 기록한다.
+CREATE TABLE IF NOT EXISTS form_sources (
+  bookid     TEXT PRIMARY KEY,
+  parsed_at  TEXT NOT NULL
+);
+
 -- ── 메타 ────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
